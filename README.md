@@ -54,6 +54,22 @@ The engine comes with a number of configuration options:
 If no options are passed the `RedisEngine` will try to connect to a Redis using
 default settings.
 
+## Storage
+
+Each session is a Redis hash under `<key_prefix><session id>`. Each value is one field,
+named `<type>:<key>`, such as `bigint:user_id`. Every write renews the expiry of the key
+to `Kemal::Session.config.timeout`. A session is stored on its first write, and Redis
+removes the key with its last field.
+
+The engine keeps no session data in memory. Every read and every write goes to Redis,
+so concurrent requests and several processes always see the current session.
+
+### Upgrading from 1.4 or older
+
+Older versions stored a session as one JSON string. The engine deletes such a key when a
+request uses it, so each user of an old session gets a new, empty session once: users who
+were signed in must sign in again.
+
 ## Best Practices
 
 ### Creating a Client
@@ -77,7 +93,7 @@ the next block of sessions.
 ## Development
 
 Redis must be running on localhost and bound to the default port to run
-specs.
+specs. The specs flush database 0 before each example.
 
 ## Contributing
 

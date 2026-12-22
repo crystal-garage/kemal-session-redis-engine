@@ -19,8 +19,7 @@ describe "Kemal::Session::RedisEngine" do
       session.int("int", 12)
       session.int("int").should eq 12
 
-      value = REDIS.get("kemal:session:#{SESSION_ID}")
-      value.should eq("{\"int\":{\"int\":12},\"bigint\":{},\"string\":{},\"float\":{},\"bool\":{},\"object\":{}}")
+      REDIS.hgetall("kemal:session:#{SESSION_ID}").should eq(["int:int", "12"])
     end
 
     it "does not create a key on read-only access" do
@@ -104,11 +103,9 @@ describe "Kemal::Session::RedisEngine" do
     it "should remove session from redis" do
       session = Kemal::Session.new(create_context(SESSION_ID))
       session.string("foo", "bar")
-      value = REDIS.get("kemal:session:#{SESSION_ID}")
-      value.should_not be_nil
+      REDIS.exists("kemal:session:#{SESSION_ID}").should eq(1)
       session.destroy
-      value = REDIS.get("kemal:session:#{SESSION_ID}")
-      value.should be_nil
+      REDIS.exists("kemal:session:#{SESSION_ID}").should eq(0)
     end
   end
 
@@ -116,16 +113,13 @@ describe "Kemal::Session::RedisEngine" do
     it "should remove session from redis" do
       session = Kemal::Session.new(create_context(SESSION_ID))
       session.string("foo", "bar")
-      value = REDIS.get("kemal:session:#{SESSION_ID}")
-      value.should_not be_nil
+      REDIS.exists("kemal:session:#{SESSION_ID}").should eq(1)
       Kemal::Session.destroy(SESSION_ID)
-      value = REDIS.get("kemal:session:#{SESSION_ID}")
-      value.should be_nil
+      REDIS.exists("kemal:session:#{SESSION_ID}").should eq(0)
     end
 
     it "should succeed if session doesnt exist in redis" do
-      value = REDIS.get("kemal:session:#{SESSION_ID}")
-      value.should be_nil
+      REDIS.exists("kemal:session:#{SESSION_ID}").should eq(0)
       expect_not_raises do
         Kemal::Session.destroy(SESSION_ID)
       end
@@ -201,6 +195,123 @@ describe "Kemal::Session::RedisEngine" do
         count = count + 1
       end
       count.should eq(5)
+    end
+  end
+
+  describe "values" do
+    it "keeps false, so a stored false is not a missing key" do
+      session = Kemal::Session.new(create_context(SESSION_ID))
+      session.bool("flag", false)
+      session.bool("flag").should be_false
+      session.bool?("flag").should be_false
+    end
+
+    it "raises for a missing key and returns nil with ?" do
+      session = Kemal::Session.new(create_context(SESSION_ID))
+      expect_raises(KeyError) { session.int("missing") }
+      session.int?("missing").should be_nil
+    end
+
+    it "keeps a float exactly and a bigint beyond Int32" do
+      session = Kemal::Session.new(create_context(SESSION_ID))
+      session.float("pi", 0.1 + 0.2)
+      session.bigint("big", Int64::MAX)
+      session.float("pi").should eq(0.1 + 0.2)
+      session.bigint("big").should eq(Int64::MAX)
+    end
+
+    it "lists the values of one type only" do
+      session = Kemal::Session.new(create_context(SESSION_ID))
+      session.int("a", 1)
+      session.int("b:c", 2)
+      session.string("a", "x")
+      session.ints.should eq({"a" => 1, "b:c" => 2})
+      session.strings.should eq({"a" => "x"})
+    end
+
+    it "sets the session timeout on the key" do
+      session = Kemal::Session.new(create_context(SESSION_ID))
+      session.int("a", 1)
+      ttl = REDIS.ttl("kemal:session:#{SESSION_ID}").as(Int64)
+      ttl.should be > 0
+      ttl.should be <= Kemal::Session.config.timeout.total_seconds
+    end
+  end
+
+  describe "without a shared cache" do
+    it "does not read a destroyed session" do
+      session = Kemal::Session.new(create_context(SESSION_ID))
+      session.bigint("user_id", 1_i64)
+      session.bigint?("user_id").should eq(1)
+
+      Kemal::Session.destroy(SESSION_ID)
+
+      session.bigint?("user_id").should be_nil
+    end
+
+    it "sees a change made by another engine, such as another process" do
+      session = Kemal::Session.new(create_context(SESSION_ID))
+      session.bigint("user_id", 1_i64)
+      session.bigint?("user_id").should eq(1)
+
+      Kemal::Session::RedisEngine.new.bigint(SESSION_ID, "user_id", 2_i64)
+
+      session.bigint?("user_id").should eq(2)
+    end
+
+    it "never gives one session the value of another while fibers run at the same time" do
+      ids = (1..4).map { Random::Secure.hex }
+      ids.each_with_index { |id, index| Kemal::Session.new(id).bigint("user_id", index.to_i64) }
+
+      wrong = 0
+      done = Channel(Nil).new
+      50.times do
+        spawn do
+          20.times do
+            index = rand(ids.size)
+            wrong += 1 unless Kemal::Session.new(ids[index]).bigint?("user_id") == index
+            Fiber.yield
+          end
+          done.send(nil)
+        end
+      end
+      50.times { done.receive }
+
+      wrong.should eq(0)
+    end
+
+    it "never writes one session's values into another while fibers run at the same time" do
+      ids = (1..4).map { Random::Secure.hex }
+      done = Channel(Nil).new
+      ids.each_with_index do |id, index|
+        spawn do
+          20.times do |count|
+            Kemal::Session.new(id).int("count:#{count}", index)
+            Fiber.yield
+          end
+          done.send(nil)
+        end
+      end
+      ids.size.times { done.receive }
+
+      ids.each_with_index do |id, index|
+        Kemal::Session.new(id).ints.values.uniq.should eq([index])
+      end
+    end
+  end
+
+  describe "a session from version 1.4 or older" do
+    it "is replaced by an empty session, without an error" do
+      key = "kemal:session:#{SESSION_ID}"
+      REDIS.set(key, %({"int":{"old":1},"bigint":{},"string":{},"float":{},"bool":{},"object":{}}))
+      session = Kemal::Session.new(create_context(SESSION_ID))
+
+      session.int?("old").should be_nil
+      REDIS.exists(key).should eq(0)
+
+      REDIS.set(key, %({"int":{"old":1}}))
+      session.int("new", 2)
+      REDIS.hgetall(key).should eq(["int:new", "2"])
     end
   end
 end
